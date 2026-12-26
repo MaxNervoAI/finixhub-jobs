@@ -27,7 +27,7 @@ const RSS_FEEDS = [
   { name: 'CoinDesk', url: 'https://www.coindesk.com/arc/outboundfeeds/rss/' },
   { name: 'Cointelegraph', url: 'https://cointelegraph.com/rss' },
   { name: 'Decrypt', url: 'https://decrypt.co/feed' },
-  { name: 'CryptoSlate', url: 'https://cryptoslate.com/feed/' },
+  // CryptoSlate removed 2026-12-26: it answers every article request with 403 from GitHub runners.
   { name: 'Bitcoin.com', url: 'https://news.bitcoin.com/feed/' }
 ];
 
@@ -370,11 +370,13 @@ async function main() {
 
   let totalUpserted = 0;
   let totalErrors = 0;
+  const feedsWithErrors = [];
 
   for (const feed of RSS_FEEDS) {
     const result = await processFeed(feed);
     totalUpserted += result.upserted;
     totalErrors += result.errors;
+    if (result.errors > 0) feedsWithErrors.push(feed.name);
   }
 
   const duration = Date.now() - startTime;
@@ -387,7 +389,12 @@ async function main() {
   console.log(`Duration: ${(duration / 1000).toFixed(2)}s`);
   console.log('='.repeat(60));
 
-  if (totalErrors > 0) {
+  // One site blocking us (403/429) must not turn the whole run red. Fail only when
+  // most feeds had errors, which means the scraper itself is broken.
+  if (feedsWithErrors.length > 0) {
+    console.log(`⚠️  Feeds with errors: ${feedsWithErrors.join(', ')}`);
+  }
+  if (feedsWithErrors.length > Math.floor(RSS_FEEDS.length / 2)) {
     process.exit(1);
   }
 }
