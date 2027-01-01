@@ -12,6 +12,7 @@
 import "dotenv/config";
 import ccxt from "ccxt";
 import * as readline from "readline";
+import { placeStopMarket } from "./lib/hl-stop.mjs";
 
 const WALLET_ADDRESS = process.env.HL_WALLET_ADDRESS;
 const PRIVATE_KEY = process.env.HL_PRIVATE_KEY;
@@ -130,10 +131,7 @@ async function main() {
   console.log(`[hl-test-trade] Placing SL order at $${actualSl.toLocaleString()}...`);
   let slOrder;
   try {
-    slOrder = await exchange.createOrder(SYMBOL, "stop", "sell", posSize, actualSl, {
-      triggerPrice: actualSl,
-      reduceOnly: true,
-    });
+    slOrder = await placeStopMarket(exchange, SYMBOL, "sell", posSize, actualSl);
     console.log(`[hl-test-trade] ✓ SL placed | order id: ${slOrder.id}`);
   } catch (e) {
     console.error(`[hl-test-trade] ✗ SL failed: ${e.message}`);
