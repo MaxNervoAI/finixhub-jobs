@@ -1,16 +1,14 @@
 name: Hyperliquid Signal Trader
 
+# Paused 2027-01-01: the 2026-11-14 experiment is closed, so the bot no longer
+# opens trades on its own. Manual runs still work. To resume, restore:
+#   workflow_run:
+#     workflows: ["AI Trade Opportunity Scanner"]
+#     types: [completed]
+#   schedule:
+#     - cron: '*/30 * * * *'
 on:
-  # Primary trigger: fires within seconds of the scanner finishing, instead of
-  # a fixed cron offset that GitHub Actions can delay by hours under load.
-  workflow_run:
-    workflows: ["AI Trade Opportunity Scanner"]
-    types: [completed]
-  # Safety net: catches anything missed if the workflow_run trigger doesn't
-  # fire (e.g. the scanner run itself fails) or a signal needs a second look.
-  schedule:
-    - cron: '*/30 * * * *'
-  workflow_dispatch: # Allow manual trigger at any time
+  workflow_dispatch:
 
 # Serialize runs — workflow_run and the schedule safety-net can fire within
 # seconds of each other, and two concurrent runs both reading "current open

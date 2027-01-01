@@ -39,6 +39,7 @@ import "dotenv/config";
 import ccxt from "ccxt";
 import { createClient } from "@supabase/supabase-js";
 import { fetchFundingContext } from "./lib/hl-funding.mjs";
+import { placeStopMarket } from "./lib/hl-stop.mjs";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -383,10 +384,7 @@ async function openTrade(exchange, signal, riskUsd) {
   // ── 2. Place SL ───────────────────────────────────────────────────────────
   let slOrderId = null;
   try {
-    const slOrder = await exchange.createOrder(symbol, "stop", slSide, posSize, slAdjusted, {
-      triggerPrice: slAdjusted,
-      reduceOnly: true,
-    });
+    const slOrder = await placeStopMarket(exchange, symbol, slSide, posSize, slAdjusted);
     slOrderId = slOrder.id;
     console.log(`[hl-trader] ✓ SL at $${slAdjusted} | id:${slOrderId}`);
   } catch (e) {

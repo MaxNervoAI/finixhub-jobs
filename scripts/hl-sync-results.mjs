@@ -34,6 +34,9 @@
  *      while other same-asset trades stacked/unstacked) — nothing in this
  *      script previously distinguished "cancelled" from "still resting",
  *      so the position sat missing its TP, undetected, for over a week.
+ *   7. If price is already past the stop and the trade is still open, close the
+ *      remainder at market instead of re-placing a stop (see lib/hl-stop.mjs).
+ *      Anything that cannot be fully closed fails the run.
  *
  * Usage: node scripts/hl-sync-results.mjs
  */
@@ -41,7 +44,8 @@
 import "dotenv/config";
 import ccxt from "ccxt";
 import { createClient } from "@supabase/supabase-js";
-import { fetchCumFundingSinceOpen } from "./lib/hl-funding.mjs";
+import { fetchCumFundingSinceOpen, fetchFundingContext } from "./lib/hl-funding.mjs";
+import { enforceStop, isFlatPositionRejection, placeStopMarket, stopLevel } from "./lib/hl-stop.mjs";
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -196,12 +200,9 @@ async function ensureBracketProtection(exchange, trade, symbol, tpOrder, slOrder
   if (trade.hl_sl_order_id && orderStatus(slOrder) === "cancelled") {
     console.error(`[hl-sync] 🚨 ${trade.asset_symbol} ${trade.bias}: tracked SL order ${trade.hl_sl_order_id} was cancelled by the exchange (not filled) — re-placing immediately, position is UNPROTECTED until this succeeds.`);
     try {
-      const slPrice = round(parseFloat(trade.signal_sl) * ratio, 2);
+      const slPrice = stopLevel(trade);
       const closeSide = isLong ? "sell" : "buy";
-      const newSl = await exchange.createOrder(symbol, "stop", closeSide, trade.position_size_contracts, slPrice, {
-        triggerPrice: slPrice,
-        reduceOnly: true,
-      });
+      const newSl = await placeStopMarket(exchange, symbol, closeSide, trade.position_size_contracts, slPrice);
       await supabase.from("hyperliquid_trades").update({ hl_sl_order_id: newSl.id, updated_at: new Date().toISOString() }).eq("id", trade.id);
       console.log(`[hl-sync] ✓ SL re-placed at $${slPrice} | id:${newSl.id}`);
     } catch (e) {
@@ -217,11 +218,51 @@ async function ensureBracketProtection(exchange, trade, symbol, tpOrder, slOrder
   return { flat: false };
 }
 
-// Hyperliquid rejects a reduce-only order with this when the position is flat.
-// Treated as positive evidence of closure — unlike fetchPositions, which this
-// script deliberately distrusts, this is the exchange refusing a write.
-function isFlatPositionRejection(err) {
-  return /reduce only order would increase position/i.test(err?.message ?? "");
+// ── Rule 7: price is past the stop but the trade is still open ───────────────
+// Trades left exposed or unaccounted for; main() fails the run if any exist.
+const stopFailures = [];
+
+async function checkBreachedStop(exchange, trade, symbol, tpOrder, slOrder) {
+  // A filled bracket is an ordinary close, handled by checkTrade.
+  if (orderStatus(tpOrder) === "filled" || orderStatus(slOrder) === "filled") return null;
+
+  let markPx;
+  try {
+    ({ markPx } = await fetchFundingContext(TESTNET, trade.asset_symbol));
+  } catch (e) {
+    console.warn(`[hl-sync] Could not fetch mark price for ${trade.asset_symbol}, skipping the stop check: ${e.message}`);
+    return null;
+  }
+
+  const res = await enforceStop(exchange, trade, symbol, { markPx, tpOrder, slOrder });
+  if (res.status === "not_breached") return null;
+
+  const label = `${trade.asset_symbol} ${trade.bias} (trade ${trade.id})`;
+  if (res.status !== "closed") {
+    const left = res.remaining != null ? ` ${res.remaining} of ${trade.position_size_contracts} not accounted for.` : "";
+    console.error(`[hl-sync] 🚨 STOP NOT ENFORCED: ${label}, mark $${markPx} is past the stop $${stopLevel(trade)}.${left} ${res.reason}`);
+    stopFailures.push(label);
+    // enforceStop cancelled the stop before closing. Let rule 6 put one back now
+    // instead of leaving nothing on the book until the next run.
+    if (res.status === "incomplete" && slOrder) slOrder.status = "canceled";
+    return null;
+  }
+
+  console.error(`[hl-sync] 🛑 STOP ENFORCED: ${label}, mark $${markPx} was past the stop $${stopLevel(trade)}. Closed at $${res.exitPrice}`);
+  const entry = parseFloat(trade.actual_entry_price);
+  const diff = trade.bias === "long" ? res.exitPrice - entry : entry - res.exitPrice;
+  const pnl = diff * trade.position_size_contracts;
+  return {
+    outcome: pnl >= 0 ? "winner" : "loser",
+    actual_exit_price: res.exitPrice,
+    actual_pnl_usd: parseFloat(pnl.toFixed(2)),
+    actual_r: trade.risk_usd ? parseFloat((pnl / trade.risk_usd).toFixed(3)) : null,
+    closed_at: new Date().toISOString(),
+    days_held: trade.created_at
+      ? parseFloat(((Date.now() - new Date(trade.created_at).getTime()) / 86_400_000).toFixed(2))
+      : null,
+    close_reason: "stop_loss",
+  };
 }
 
 // ── Funding stop: force-close if funding paid has eaten the risk budget ──────
@@ -327,6 +368,10 @@ async function checkTrade(exchange, trade) {
   if (isPartialFill(slOrder)) {
     console.warn(`[hl-sync] ⚠ PARTIAL FILL: ${trade.asset_symbol} ${trade.bias} SL order ${trade.hl_sl_order_id} — filled ${slOrder.filled}/${(slOrder.filled ?? 0) + (slOrder.remaining ?? 0)}. Leaving as open; no partial-position accounting exists yet.`);
   }
+
+  // Rule 7 runs before rule 6: past the stop, a fresh stop order is no protection.
+  const breached = await checkBreachedStop(exchange, trade, symbol, tpOrder, slOrder);
+  if (breached) return breached;
 
   // Rule 6: an order that's explicitly cancelled/rejected (not filled, not
   // resting) means the position is missing real protection right now — fix
@@ -634,6 +679,11 @@ async function main() {
 
   console.log(`\n[hl-sync] Running structural health checks...`);
   await runHealthChecks();
+
+  if (stopFailures.length) {
+    console.error(`\n[hl-sync] 🚨 ${stopFailures.length} trade(s) past their stop and still open: ${stopFailures.join(", ")}. Check them on Hyperliquid.`);
+    process.exitCode = 1;
+  }
 
   if (failedWrites.length) {
     console.error(
